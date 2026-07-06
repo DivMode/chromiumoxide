@@ -8,7 +8,6 @@ use futures::channel::oneshot::Sender;
 use futures::stream::Stream;
 use futures::task::{Context, Poll};
 
-use chromiumoxide_cdp::cdp::CdpEventMessage;
 use chromiumoxide_cdp::cdp::browser_protocol::page::{FrameId, GetFrameTreeParams};
 use chromiumoxide_cdp::cdp::browser_protocol::{
     browser::BrowserContextId,
@@ -16,6 +15,7 @@ use chromiumoxide_cdp::cdp::browser_protocol::{
     target::{AttachToTargetParams, SessionId, SetAutoAttachParams, TargetId, TargetInfo},
 };
 use chromiumoxide_cdp::cdp::events::CdpEvent;
+use chromiumoxide_cdp::cdp::CdpEventMessage;
 use chromiumoxide_types::{Command, Method, Request, Response};
 
 use crate::auth::Credentials;
@@ -35,7 +35,7 @@ use crate::handler::page::PageHandle;
 use crate::handler::viewport::Viewport;
 use crate::handler::{PageInner, REQUEST_TIMEOUT};
 use crate::listeners::{EventListenerRequest, EventListeners};
-use crate::{ArcHttpRequest, page::Page};
+use crate::{page::Page, ArcHttpRequest};
 use chromiumoxide_cdp::cdp::js_protocol::runtime::{
     ExecutionContextId, RunIfWaitingForDebuggerParams,
 };
@@ -321,101 +321,114 @@ impl Target {
     /// Advance that target's state
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>, now: Instant) -> Option<TargetEvent> {
         if !self.is_page() {
-            // can only poll pages
-            return None;
-        }
-        match &mut self.init_state {
-            TargetInit::AttachToTarget => {
-                self.init_state = TargetInit::InitializingFrame(FrameManager::init_commands(
-                    self.config.request_timeout,
-                ));
-                let params = AttachToTargetParams::builder()
-                    .target_id(self.target_id().clone())
-                    .flatten(true)
-                    .build()
-                    .unwrap();
+            // catchseo patch (OOPIF session drain): a non-page target — a
+            // cross-origin out-of-process iframe (OOPIF) attached via
+            // `Target.attachToTarget { flatten: true }` — never runs the page
+            // init state machine below. But if a caller obtained a `Page` bound
+            // to that attached session via `Handler::get_page(target_id)`, the
+            // Page's queued CDP commands must still be flushed to the websocket,
+            // or `page.execute()` on the OOPIF session sits unread in the
+            // target's channel until its `CommandFuture` times out. Skip init
+            // (page-only) and fall through to the command-drain loop below — but
+            // only once a session + page handle exist (nothing to drain
+            // otherwise), preserving the original early-out for bare targets.
+            if self.session_id.is_none() || self.page.is_none() {
+                return None;
+            }
+        } else {
+            match &mut self.init_state {
+                TargetInit::AttachToTarget => {
+                    self.init_state = TargetInit::InitializingFrame(FrameManager::init_commands(
+                        self.config.request_timeout,
+                    ));
+                    let params = AttachToTargetParams::builder()
+                        .target_id(self.target_id().clone())
+                        .flatten(true)
+                        .build()
+                        .unwrap();
 
-                return Some(TargetEvent::Request(Request::new(
-                    params.identifier(),
-                    serde_json::to_value(params).unwrap(),
-                )));
-            }
-            TargetInit::InitializingFrame(cmds) => {
-                self.session_id.as_ref()?;
-                if let Poll::Ready(poll) = cmds.poll(now) {
-                    return match poll {
-                        None => {
-                            if let Some(isolated_world_cmds) =
-                                self.frame_manager.ensure_isolated_world(UTILITY_WORLD_NAME)
-                            {
-                                *cmds = isolated_world_cmds;
-                            } else {
-                                self.init_state = TargetInit::InitializingNetwork(
-                                    self.network_manager.init_commands(),
-                                );
-                            }
-                            self.poll(cx, now)
-                        }
-                        Some(Ok((method, params))) => Some(TargetEvent::Request(Request {
-                            method,
-                            session_id: self.session_id.clone().map(Into::into),
-                            params,
-                        })),
-                        Some(Err(_)) => Some(self.on_initialization_failed()),
-                    };
-                } else {
-                    return None;
+                    return Some(TargetEvent::Request(Request::new(
+                        params.identifier(),
+                        serde_json::to_value(params).unwrap(),
+                    )));
                 }
-            }
-            TargetInit::InitializingNetwork(cmds) => {
-                advance_state!(
-                    self,
-                    cx,
-                    now,
-                    cmds,
-                    TargetInit::InitializingPage(Self::page_init_commands(
-                        self.config.request_timeout
-                    ))
-                );
-            }
-            TargetInit::InitializingPage(cmds) => {
-                advance_state!(
-                    self,
-                    cx,
-                    now,
-                    cmds,
-                    match self.config.viewport.as_ref() {
-                        Some(viewport) => TargetInit::InitializingEmulation(
-                            self.emulation_manager.init_commands(viewport)
-                        ),
-                        None => TargetInit::Initialized,
+                TargetInit::InitializingFrame(cmds) => {
+                    self.session_id.as_ref()?;
+                    if let Poll::Ready(poll) = cmds.poll(now) {
+                        return match poll {
+                            None => {
+                                if let Some(isolated_world_cmds) =
+                                    self.frame_manager.ensure_isolated_world(UTILITY_WORLD_NAME)
+                                {
+                                    *cmds = isolated_world_cmds;
+                                } else {
+                                    self.init_state = TargetInit::InitializingNetwork(
+                                        self.network_manager.init_commands(),
+                                    );
+                                }
+                                self.poll(cx, now)
+                            }
+                            Some(Ok((method, params))) => Some(TargetEvent::Request(Request {
+                                method,
+                                session_id: self.session_id.clone().map(Into::into),
+                                params,
+                            })),
+                            Some(Err(_)) => Some(self.on_initialization_failed()),
+                        };
+                    } else {
+                        return None;
                     }
-                );
-            }
-            TargetInit::InitializingEmulation(cmds) => {
-                advance_state!(self, cx, now, cmds, TargetInit::Initialized);
-            }
-            TargetInit::Initialized => {
-                if let Some(initiator) = self.initiator.take() {
-                    // make sure that the main frame of the page has finished loading
-                    if self
-                        .frame_manager
-                        .main_frame()
-                        .map(|frame| frame.is_loaded())
-                        .unwrap_or_default()
-                    {
-                        if let Some(page) = self.get_or_create_page() {
-                            let _ = initiator.send(Ok(page.clone().into()));
+                }
+                TargetInit::InitializingNetwork(cmds) => {
+                    advance_state!(
+                        self,
+                        cx,
+                        now,
+                        cmds,
+                        TargetInit::InitializingPage(Self::page_init_commands(
+                            self.config.request_timeout
+                        ))
+                    );
+                }
+                TargetInit::InitializingPage(cmds) => {
+                    advance_state!(
+                        self,
+                        cx,
+                        now,
+                        cmds,
+                        match self.config.viewport.as_ref() {
+                            Some(viewport) => TargetInit::InitializingEmulation(
+                                self.emulation_manager.init_commands(viewport)
+                            ),
+                            None => TargetInit::Initialized,
+                        }
+                    );
+                }
+                TargetInit::InitializingEmulation(cmds) => {
+                    advance_state!(self, cx, now, cmds, TargetInit::Initialized);
+                }
+                TargetInit::Initialized => {
+                    if let Some(initiator) = self.initiator.take() {
+                        // make sure that the main frame of the page has finished loading
+                        if self
+                            .frame_manager
+                            .main_frame()
+                            .map(|frame| frame.is_loaded())
+                            .unwrap_or_default()
+                        {
+                            if let Some(page) = self.get_or_create_page() {
+                                let _ = initiator.send(Ok(page.clone().into()));
+                            } else {
+                                self.initiator = Some(initiator);
+                            }
                         } else {
                             self.initiator = Some(initiator);
                         }
-                    } else {
-                        self.initiator = Some(initiator);
                     }
                 }
-            }
-            TargetInit::Closing => return None,
-        };
+                TargetInit::Closing => return None,
+            };
+        }
         loop {
             if let Some(frame) = self.frame_manager.main_frame() {
                 if frame.is_loaded() {

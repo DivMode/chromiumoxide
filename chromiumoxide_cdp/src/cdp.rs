@@ -67751,6 +67751,15 @@ pub mod browser_protocol {
     }
     #[doc = "Network domain allows tracking network activities of the page. It exposes information about http,\nfile, data and other requests and responses, their headers, bodies, timing, etc."]
     pub mod network {
+            // catchseo patch — Chrome 138 renamed `privateNetworkRequestPolicy` to
+            // `localNetworkAccessRequestPolicy` (Local Network Access spec). The old
+            // field is now absent on `Network.requestWillBeSentExtraInfo` events,
+            // and chromiumoxide's `untagged` Message enum spins on the deser failure.
+            // Falling back to `Allow` is semantically meaningless here — no consumer
+            // reads this field — but it stops the spin.
+            fn default_private_network_request_policy() -> PrivateNetworkRequestPolicy {
+                PrivateNetworkRequestPolicy::Allow
+            }
         use serde::{Deserialize, Serialize};
         #[doc = "Resource type as it was perceived by the rendering engine."]
         #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -73239,6 +73248,7 @@ pub mod browser_protocol {
             #[serde(deserialize_with = "super::super::de::deserialize_from_str")]
             pub initiator_ip_address_space: IpAddressSpace,
             #[serde(rename = "privateNetworkRequestPolicy")]
+            #[serde(default = "default_private_network_request_policy")]
             #[serde(deserialize_with = "super::super::de::deserialize_from_str")]
             pub private_network_request_policy: PrivateNetworkRequestPolicy,
         }
